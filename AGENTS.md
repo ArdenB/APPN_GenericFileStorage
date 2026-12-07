@@ -194,6 +194,10 @@ It ships **no data**.
 
 ### Commands
 
+Before doing an operational task (new project, field day, issues, status
+scan) check [`docs/guides/README.md`](docs/guides/README.md) and follow the
+matching guide.
+
 Everything runs from the **repo root** — scripts resolve the git root with
 `gitpython`, `chdir` into it, and use it as the default `--path`.
 

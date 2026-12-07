@@ -1,5 +1,37 @@
 """
 Py script to automatically generate a folder structure
+
+Duplicate-run system
+--------------------
+A *duplicate* is a deliberate reprocess of another run's raw data (e.g. a
+BaseStation GNSS re-run) given its own run number so .gpro outputs never
+collide. The raw stays with the primary run; only products differ.
+
+Workflow:
+
+1. **Enable** — set ``DuplicateRuns=True`` on the date's row in the
+   project ``FieldLog.csv`` and re-run this script. That adds three
+   columns to the day's ``RunOverview.csv``: ``DuplicateRun`` (bool,
+   this row is a duplicate), ``DupOf`` (run number of the original) and
+   ``BestRun`` (bool, promote this row to group winner). Only an
+   explicit True enables; with the flag unset, all-default duplicate
+   columns are stripped from existing tables, but columns holding real
+   curation are kept (with a warning to set the FieldLog flag).
+2. **Curate** — in ``RunOverview.csv`` flag the reprocessed row
+   ``DuplicateRun=True`` and point ``DupOf`` at the original run, either
+   by name (``run_02``) or bare number (``2``). Flag at most one row per
+   group ``BestRun=True`` to make it the winner; with no ``BestRun``
+   the original wins.
+3. **Resolve** — ``Code.functions.issue_yaml.run_disposition`` builds
+   the groups: ``DupOf`` chains collapse to the root original, each
+   group gets exactly one winner (two ``BestRun`` rows raise), and
+   malformed/cyclic ``DupOf`` degrades to a *flat* duplicate — grouped
+   with nothing, never a winner unless self-promoted via ``BestRun``.
+4. **Consume** — PS00_ProcessingStatus skips registry rules marked
+   ``primary_only`` (raw-side checks; see
+   ``reference/sensor_pipelines/_schema.json``) for duplicates: N/A,
+   never failed. QA02_SpectralComparison keeps only each group's winner
+   in cross-run stats unless ``--include-duplicates`` is passed.
 """
 
 # ==============================================================================
@@ -14,10 +46,10 @@ __email__ = "arden.burrell@sydney.edu.au"
 
 import os
 import sys
-import git
 import argparse
 import pathlib
 import time
+import git
 from git import exc as git_exc
 from collections import OrderedDict
 
@@ -28,9 +60,14 @@ import pandas as pd
 import yaml
 # import ipdb
 
+# ProjectBuilder.py sits at the repo root, so its own folder (auto-inserted
+# into sys.path) makes the shared Code.functions packages importable.
+import Code.functions.issue_yaml as iy  # pyright: ignore[reportMissingImports]
+
 # ==============================================================================
 
 def main(args, repo):
+    # FIX SENSOR ADDING FUNCTION
 
     # ========== pull the repo ==========
     if not args.no_git:
@@ -40,25 +77,45 @@ def main(args, repo):
 
     # ========== make and check the node folders ==========
     # +++++ Load the node yaml file +++++
-    nodeinfo = yaml.safe_load(open(f"{args.projectsYAML}", "r"))
+    nodeinfo = _loadYAML(args.projectsYAML)
     # +++++ Loop over each node +++++
     for node in nodeinfo["nodes"]:
         # +++++ Check the folders and the project log +++++
         df, gitmod  = NodeChecker(args, node, gitmod, repo)
 
         # ========== Make the column names for the csv file ==========
-        colnames = ["Year", "Month", "Day", "Sensor", "Technician", "Runs", "Site", "MakeNotesFile", "MakeTableFile", "CheckSum"]
+        colnames = ["Year", "Month", "Day", "Sensor", "Technician", "Runs", "Site", "MakeNotesFile", "MakeTableFile", "DuplicateRuns", "CheckSum"]
 
         # ========== Check if there are any project ==========
         if df.empty:
-            break # Exit the loop as ther are no projects to make files for
+            continue # Exit the loop as ther are no projects to make files for
 
         # ========== Track whether the project summary CSV needs re-saving ==========
         pfilename = f"./{node['name']}/{node['name']}_ProjectsSummary.csv"
         psum_modified = False
 
+        # ========== Load the sync summary (storage-tier truth) ==========
+        # Projects demoted off the SSD tier must NOT have their folder
+        # skeletons regenerated here — the archiving process should have
+        # removed them from the ProjectsSummary table; warn loudly if not.
+        syncfname = f"./{node['name']}/{node['name']}_SyncSummary.csv"
+        df_sync = (pd.read_csv(syncfname, index_col="ProjectName")
+                   if os.path.isfile(syncfname) else None)
+
         # ========== Loop over every project ==========
         for project, row in df.iterrows():
+
+            # ========== Skip projects demoted off the SSD tier ==========
+            if df_sync is not None and project in df_sync.index:
+                ssd = str(df_sync.loc[project, "SSD"]).strip().upper()
+                if ssd != "TRUE":
+                    print(f"WARNING: {project} is demoted off the SSD tier "
+                          f"(SSD={ssd} in {syncfname}) but is still listed in "
+                          f"the ProjectsSummary table — skipping folder "
+                          f"creation. The archiving process should have "
+                          f"removed its row; please delete it from "
+                          f"{pfilename}.")
+                    continue
 
             # ========== Check the project info and make folders ==========
             df_flog, gitmod, flog_fname, Site_names, ProjectInfo, = projBuilder(project, node, colnames, args, repo, gitmod)
@@ -99,14 +156,14 @@ def main(args, repo):
     # ========== Do a git commit ==========
     if gitmod:
         if not args.no_git:
-            print(f"Code Sucessfull. New files and folders created. Starting git push at {pd.Timestamp.now()}")
+            print(f"Code successful. Tracked files changed; starting git commit and push at {pd.Timestamp.now()}")
             repo.index.commit(f'Commit from python script {__file__}. ')
             repo.git.push()
         else:
-            print(f"Code Sucessfull. Git Disabled with command line arguments")
+            print("Code successful. Tracked files changed but git is disabled (--no-git); commit manually.")
         # breakpoint()
     else:
-        print("Code Sucessfull. No new files created")
+        print("Code successful. No tracked files changed (new empty folders, if any, are not tracked by git).")
     
     # breakpoint()
 
@@ -157,17 +214,18 @@ def Sitebuilder(flog_fname, df_flog, index, frow, check, site, project, node, ar
     sitename = _sitenamemaker(site)
     
 	# +++++ Check if there is already a sensor folder +++++
-    pymkdir(f"./{node["name"]}/{project}/{sitename}/{frow.Sensor}")
+    pymkdir(f"./{node['name']}/{project}/{sitename}/{frow.Sensor}")
     # NOTE: the per-site sensors list in ProjectSummary.yaml is rebuilt from
     # the field log by _syncSiteSensors() after all rows are processed.
     
-	# +++++ Make the field day folder +++++
+    # +++++ Make the field day folder +++++
     dname    = f"{frow.Year:02d}{frow.Month:02d}{frow.Day:02d}"
-    folder  = f"./{node["name"]}/{project}/{sitename}/{frow.Sensor}/{dname}"
+    folder  = f"./{node['name']}/{project}/{sitename}/{frow.Sensor}/{dname}"
     for runNo in np.arange(frow.Runs):
         for fldr in ["T0_raw", "T1_proc", "T2_traits"]:
             pymkdir(f"{folder}/run_{runNo:02d}/{fldr}")
-
+        # +++++ make a QC folder +++++ 
+        # sensors with QC_data
         sensors_QC = ["GOBI", "CALVIS"] # Add more sensors with QC data here
         if frow.Sensor in sensors_QC:
             pymkdir(f"{folder}/run_{runNo:02d}/T1_proc/QC_data")
@@ -204,44 +262,41 @@ def Sitebuilder(flog_fname, df_flog, index, frow, check, site, project, node, ar
     else:
         skip_table = (make_table is False) or (make_table == 0)
     make_table_resolved = not skip_table
+
+    # +++++ Resolve the duplicate-runs flag +++++
+    # Opposite default to the Make* flags: only an explicit True adds the
+    # DuplicateRun/DupOf/BestRun columns to this day's RunOverview.csv.
+    dup_runs = frow.DuplicateRuns
+    if isinstance(dup_runs, str):
+        dup_resolved = dup_runs.strip().lower() in ("true", "t", "1", "yes", "y")
+    elif pd.isna(dup_runs):
+        dup_resolved = False
+    else:
+        dup_resolved = bool(dup_runs)
+
     if make_table_resolved:
-        run_overview_fname = f"{folder}/RunOverview.csv"
-        # Don't overwrite existing tables; users may have added extra columns.
-        if not os.path.isfile(run_overview_fname):
-            run_names = [f"run_{runNo:02d}" for runNo in np.arange(frow.Runs)]
-            # Per-run status trigger bools:
-            #   RunFailed  — no recoverable data for the entire run
-            #   Issues     — something went wrong but recoverable data exists
-            #                (partial payload loss, QC failures, degraded quality)
-            #   Deviations — no fault, but the capture plan deviated from the
-            #                standard full capture (e.g. intended RGB-only run)
-            run_cols: dict[str, list] = {
-                "RunFailed": [False] * len(run_names),
-                "Issues": [False] * len(run_names),
-                "Deviations": [False] * len(run_names),
-            }
-            # FIELDOBS runs need an extra column to record the type of field data captured.
-            if frow.Sensor == "FIELDOBS":
-                run_cols["FieldDataType"] = [""] * len(run_names)
-            df_runs = pd.DataFrame(run_cols, index=run_names)
-            df_runs.index.name = "Run"
-            df_runs.to_csv(run_overview_fname)
-            if not args.no_git:
-                _gitAddRetry(repo, run_overview_fname)
-                gitmod = True
-        else:
-            # Propagate newly specced status columns to existing tables,
-            # never touching existing values or user-added columns.
-            df_runs = pd.read_csv(run_overview_fname, index_col="Run")
-            status_cols = ["RunFailed", "Issues", "Deviations"]
-            missing_cols = [c for c in status_cols if c not in df_runs.columns]
-            if missing_cols:
-                for col in missing_cols:
-                    df_runs[col] = False
-                df_runs.to_csv(run_overview_fname)
-                print(f"Added status column(s) {missing_cols} to {run_overview_fname}")
+        run_names = [f"run_{runNo:02d}" for runNo in np.arange(frow.Runs)]
+        df_runs, gitmod = _runOverviewTable(folder, run_names, frow.Sensor,
+                                            dup_resolved, args, repo, gitmod)
+
+        # +++++ Issue-YAML templates for triggered runs (P9, plan 3.1) +++++
+        # Users flip a Deviations/Issues/RunFailed bool in RunOverview.csv and
+        # re-run this script to get their pre-filled ticket file immediately
+        # (no waiting for the scheduled PS00 scan). Shared logic in
+        # Code.functions.issue_yaml: create-if-absent, additive patching only,
+        # existing operator content is never modified.
+        date_dir = pathlib.Path(folder)
+        repo_root = pathlib.Path(__file__).resolve().parent
+        pipeline = iy.load_sensor_pipeline(repo_root, frow.Sensor)
+        for run_name in df_runs.index:
+            triggers = iy.read_triggers(date_dir, str(run_name))
+            action = iy.ensure_issue_yaml(date_dir, str(run_name), frow.Sensor,
+                                          triggers, pipeline)
+            if action:
+                yaml_fname = date_dir / f"{run_name}_Issues.yaml"
+                print(f"Issue YAML {action}: {yaml_fname}")
                 if not args.no_git:
-                    _gitAddRetry(repo, run_overview_fname)
+                    _gitAddRetry(repo, str(yaml_fname))
                     gitmod = True
 
     # +++++ Write the resolved True/False back into the field log +++++
@@ -249,6 +304,7 @@ def Sitebuilder(flog_fname, df_flog, index, frow, check, site, project, node, ar
     flag_updates = {
         "MakeNotesFile": make_notes_resolved,
         "MakeTableFile": make_table_resolved,
+        "DuplicateRuns": dup_resolved,
     }
     needs_update = False
     for col, resolved in flag_updates.items():
@@ -278,6 +334,157 @@ def Sitebuilder(flog_fname, df_flog, index, frow, check, site, project, node, ar
             _gitAddRetry(repo, flog_fname)
             gitmod = True
     return df_flog, gitmod
+
+# ==================================================================================
+def _runOverviewTable(folder, run_names, sensor, duplicate_runs, args, repo,
+                      gitmod):
+    """Create or migrate the RunOverview.csv for one date folder.
+
+    Specced columns (created in new tables, back-filled into existing
+    ones without touching existing values or user-added columns):
+
+    Status trigger bools, ordered by escalating severity (P9
+    processing-status plan §3.1): ``Deviations`` — no fault, but the
+    capture plan deviated from the standard full capture; ``Issues`` —
+    something went wrong but recoverable data exists; ``RunFailed`` —
+    no recoverable data for the entire run.
+
+    Duplicate-run tracking (only specced when the FieldLog row's
+    ``DuplicateRuns`` bool is set, or when an existing table already
+    holds non-default values in them): ``DuplicateRun`` — this row is a
+    deliberate reprocess of another run's raw, given a new run number to
+    avoid .gpro confusion; ``DupOf`` — run number of the original being
+    reprocessed; ``BestRun`` — declares this row the duplicate group's
+    winner (the version QA/extraction should use). When no row in a
+    group is flagged, the original wins. Winner resolution lives in
+    ``Code.functions.issue_yaml.run_disposition``. With the flag unset,
+    all-default duplicate columns are stripped from existing tables.
+    Parameters
+    ----------
+    folder : str
+        Date folder path (``.../{Sensor}/{YYYYMMDD}``).
+    run_names : list of str
+        Expected run folder names (``run_00`` ...); rows missing from an
+        existing table are appended with default values.
+    sensor : str
+        Sensor platform name (FIELDOBS tables get a ``FieldDataType``
+        column).
+    duplicate_runs : bool
+        Resolved ``DuplicateRuns`` flag from the FieldLog row: gates the
+        duplicate-tracking columns as described above.
+    args : argparse.Namespace
+        Parsed command-line arguments.
+    repo : git.Repo or None
+        GitPython Repo object (``None`` when ``--no-git`` is set).
+    gitmod : bool
+        Flag indicating if the git repo has been modified.
+
+    Returns
+    -------
+    df_runs : pandas.DataFrame
+        The run overview table, indexed by ``Run``.
+    gitmod : bool
+        Updated git modification flag.
+    """
+    run_overview_fname = f"{folder}/RunOverview.csv"
+    # Specced per-run columns and their fill defaults (canonical order).
+    spec_cols = {"Deviations": False, "Issues": False, "RunFailed": False}
+    dup_cols = {"DuplicateRun": False, "DupOf": "", "BestRun": False}
+    if duplicate_runs:
+        spec_cols.update(dup_cols)
+    # Don't overwrite existing tables; users may have added extra columns.
+    if not os.path.isfile(run_overview_fname):
+        run_cols: dict[str, list] = {
+            c: [v] * len(run_names) for c, v in spec_cols.items()}
+        # FIELDOBS runs need an extra column to record the type of field data captured.
+        if sensor == "FIELDOBS":
+            run_cols["FieldDataType"] = [""] * len(run_names)
+        df_runs = pd.DataFrame(run_cols, index=run_names)
+        df_runs.index.name = "Run"
+        df_runs.to_csv(run_overview_fname)
+        if not args.no_git:
+            _gitAddRetry(repo, run_overview_fname)
+            gitmod = True
+    else:
+        # Propagate newly specced columns to existing tables and enforce
+        # the canonical column order (specced columns first, then any
+        # user-added columns), never touching existing values.
+        df_runs = pd.read_csv(run_overview_fname, index_col="Run")
+        # +++++ Duplicate-column gating on existing tables +++++
+        dropped_cols = []
+        if not duplicate_runs:
+            present = [c for c in dup_cols if c in df_runs.columns]
+            if present and _dupColsHaveData(df_runs, present):
+                # Real curation exists — spec the full set so a partially
+                # migrated table still gains any missing duplicate columns.
+                print(f"{run_overview_fname}: duplicate-run values present "
+                      f"but DuplicateRuns is not set in FieldLog.csv — "
+                      f"keeping the columns (set the FieldLog flag to True "
+                      f"to silence this).")
+                spec_cols.update(dup_cols)
+            elif present:
+                # Back-filled defaults only — strip them.
+                df_runs = df_runs.drop(columns=present)
+                dropped_cols = present
+        missing_cols = [c for c in spec_cols if c not in df_runs.columns]
+        for col in missing_cols:
+            df_runs[col] = spec_cols[col]
+        # Append rows for runs added after the table was created (e.g.
+        # Runs increased in the field log). Existing rows are untouched.
+        missing_runs = [r for r in run_names if r not in df_runs.index]
+        for run_name in missing_runs:
+            df_runs.loc[run_name] = pd.Series(
+                {c: spec_cols.get(c, np.nan) for c in df_runs.columns})
+        ordered = list(spec_cols) + [c for c in df_runs.columns
+                                     if c not in spec_cols]
+        if (missing_cols or missing_runs or dropped_cols
+                or list(df_runs.columns) != ordered):
+            df_runs = df_runs[ordered]
+            df_runs.to_csv(run_overview_fname)
+            if missing_cols:
+                print(f"Added status column(s) {missing_cols} to {run_overview_fname}")
+            if dropped_cols:
+                print(f"Removed unused duplicate-run column(s) {dropped_cols} "
+                      f"from {run_overview_fname}")
+            if missing_runs:
+                print(f"Added run row(s) {missing_runs} to {run_overview_fname}")
+            if not args.no_git:
+                _gitAddRetry(repo, run_overview_fname)
+                gitmod = True
+    return df_runs, gitmod
+
+
+# ==================================================================================
+def _dupColsHaveData(df_runs, cols):
+    """Check whether any duplicate-tracking column holds a non-default value.
+
+    Parameters
+    ----------
+    df_runs : pandas.DataFrame
+        Loaded RunOverview table.
+    cols : list of str
+        The duplicate-tracking columns present in the table (subset of
+        ``DuplicateRun``/``DupOf``/``BestRun``).
+
+    Returns
+    -------
+    bool
+        True when any bool column is truthy on any row, or ``DupOf``
+        holds any non-empty value.
+    """
+    for col in cols:
+        vals = df_runs[col].dropna()
+        if col == "DupOf":
+            if vals.astype(str).str.strip().ne("").any():
+                return True
+        else:
+            for v in vals:
+                truthy = (v.strip().lower() in ("true", "t", "1", "yes", "y")
+                          if isinstance(v, str) else bool(v))
+                if truthy:
+                    return True
+    return False
+
 
 def projBuilder(project, node, colnames, args, repo, gitmod):
     """
@@ -320,18 +527,18 @@ def projBuilder(project, node, colnames, args, repo, gitmod):
     """
     # ========== Check the folders exist ==========
     for fld in ["Documentation", "Code"]:
-        pymkdir(f"./{node["name"]}/{project}/{fld}")
+        pymkdir(f"./{node['name']}/{project}/{fld}")
     
     # ========== Load a project yaml ==========
-    psyl_fname = f"./{node["name"]}/{project}/ProjectSummary.yaml"
+    psyl_fname = f"./{node['name']}/{project}/ProjectSummary.yaml"
     ProjectInfo, gitmod = _projYAML(project, psyl_fname, args, repo, gitmod)
-
+    
     # Ensure ProjectInfo is treated as a dictionary
     assert isinstance(ProjectInfo, dict), f"ProjectInfo must be a dictionary, got {type(ProjectInfo)}"
-
+    
 
     # ========== Check the field log ==========
-    flog_fname = f"./{node["name"]}/{project}/FieldLog.csv"
+    flog_fname = f"./{node['name']}/{project}/FieldLog.csv"
     if not os.path.isfile(flog_fname):
         # +++++ Create and empty field log +++++
         df_flogO = pd.DataFrame(columns=colnames)
@@ -357,8 +564,8 @@ def projBuilder(project, node, colnames, args, repo, gitmod):
 
     for site in sites:
         # Add validation for site structure
-        if (isinstance(site, dict) and
-            site.get("name", "") != "" and
+        if (isinstance(site, dict) and 
+            site.get("name", "") != "" and 
             site.get("year", -9999) != -9999):
             # ========== To Do Sanity check a log file ==========
             # This will also need to include some ability to edit files
@@ -411,13 +618,14 @@ def NodeChecker(args, node, gitmod, repo):
     - Creates the node folder and project summary CSV if missing.
     - Adds new files to git if enabled.
     - Ensures all required columns are present in the CSV.
+    - Checks for project folders that exist but are missing from CSV and warns the user.
     """
     # +++++ Check if the folder exist already +++++
-    pymkdir(f"./{node["name"]}")
+    pymkdir(f"./{node['name']}")
 
     # +++++ Check if project csv already exists +++++
     # This file is a bool array of projects vs sensors
-    pfilename = f"./{node["name"]}/{node["name"]}_ProjectsSummary.csv"
+    pfilename = f"./{node['name']}/{node['name']}_ProjectsSummary.csv"
 
     # ========= Check if the file already exists and has the correct columns =========
     if not os.path.isfile(pfilename):
@@ -431,19 +639,18 @@ def NodeChecker(args, node, gitmod, repo):
         if not args.no_git and repo is not None:
             _gitAddRetry(repo, pfilename)
             gitmod = True
-
     # ========== Load the file with projects and fix any missing columns ==========
     # Always read in the csv for consistency check to avoid read issues
     df = pd.read_csv(pfilename, header=0, index_col=0)
     df, gitmod = _df_col_check(df, pfilename, node["SensorPlatforms"], args, repo, gitmod, fill_val=False)
 
     # ========== Check for project folders that exist but are missing from CSV ==========
-    node_path = f"./{node["name"]}"
+    node_path = f"./{node['name']}"
     if os.path.exists(node_path):
         # Get all directories in the node folder
         all_items = os.listdir(node_path)
         project_folders = []
-
+        
         # Filter for project folders (start with year pattern like 2025_, 2026_)
         # Exclude non-project items
         exclude_items = ['Documents', 'Code', 'sync.ffs_db', '.DS_Store']
@@ -454,15 +661,18 @@ def NodeChecker(args, node, gitmod, repo):
                 # Check if folder name starts with a 4-digit year (20XX_)
                 if len(item) > 4 and item[:4].isdigit() and item[4] == '_':
                     project_folders.append(item)
-
+        
         # Compare with projects in the CSV
         csv_projects = set(df.index.tolist())
         folder_projects = set(project_folders)
         missing_from_csv = folder_projects - csv_projects
-
+        
         if missing_from_csv:
             print(f"WARNING: Found {len(missing_from_csv)} project folder(s) not in CSV {pfilename}: {sorted(missing_from_csv)}")
             print(f"Please manually add these projects to the CSV file if they should be tracked.")
+
+    # ========== Ensure every project is tracked in the sync summary CSV ==========
+    gitmod = SyncSummaryChecker(node, df, args, repo, gitmod)
 
     # +++++ Check if the file has been changed git status +++++
     if not args.no_git:
@@ -470,6 +680,120 @@ def NodeChecker(args, node, gitmod, repo):
 
     return df, gitmod
 
+
+def SyncSummaryChecker(node, df, args, repo, gitmod):
+    """
+    Ensure every project in the project summary has a row in the sync summary CSV.
+
+    New projects are appended to ``{node}_SyncSummary.csv`` with ``SSD`` set to
+    TRUE and all other storage locations (``HDDarchive``, ``RDS_ColdStorage``,
+    ``RDS_project``) set to FALSE, ``RDSexclusive`` set to FALSE, an empty
+    ``LastSyncDate``, and a ``SyncStatus`` of ``Unsynced``. ``RDSexclusive``
+    marks Tier3 cold-storage projects that are allowed to have only ONE copy
+    (living on the RDS). Existing rows are left untouched so any manual edits
+    and formatting are preserved; if an existing file predates the
+    ``RDSexclusive`` column, the column is inserted after ``RDS_project`` with
+    FALSE for every row.
+
+    Parameters
+    ----------
+    node : dict
+        Dictionary containing node information (e.g., name).
+    df : pandas.DataFrame
+        The node's project summary DataFrame, indexed by project name.
+    args : argparse.Namespace
+        Parsed command-line arguments.
+    repo : git.Repo or None
+        GitPython Repo object for git operations, or None when --no-git is set.
+    gitmod : bool
+        Flag indicating if the git repo has been modified.
+
+    Returns
+    -------
+    gitmod : bool
+        Updated git modification flag.
+
+    Notes
+    -----
+    - Creates the sync summary CSV if it does not exist.
+    - Only appends projects that are missing from the sync summary.
+    - Adds the file to git if enabled.
+    """
+    # ========== Resolve the sync summary file path and header ==========
+    syncfname = f"./{node['name']}/{node['name']}_SyncSummary.csv"
+    header = "ProjectName,SSD,HDDarchive,RDS_ColdStorage,RDS_project,RDSexclusive,LastSyncDate,SyncStatus"
+    # Position of RDSexclusive in the header (after RDS_project)
+    rdsex_idx = header.split(",").index("RDSexclusive")
+
+    # ========== Read existing content and project names (if any) ==========
+    migrated = False
+    if os.path.isfile(syncfname):
+        with open(syncfname, "r") as fh:
+            content = fh.read()
+        lines = content.splitlines()
+        # +++++ Migrate files that predate the RDSexclusive column +++++
+        # Insert the column after RDS_project with FALSE for every row.
+        # Safe to split on "," here: all fields before the insertion point
+        # are project names / TRUE-FALSE flags (never quoted commas).
+        if lines and "RDSexclusive" not in lines[0].split(","):
+            print(f"Adding RDSexclusive column (default FALSE) to {syncfname}")
+            fixed = []
+            for i, line in enumerate(lines):
+                if not line.strip():
+                    fixed.append(line)
+                    continue
+                fields = line.split(",")
+                fields.insert(rdsex_idx, "RDSexclusive" if i == 0 else "FALSE")
+                fixed.append(",".join(fields))
+            lines = fixed
+            content = "\n".join(lines) + "\n"
+            migrated = True
+        existing = {
+            line.split(",", 1)[0].strip()
+            for line in lines[1:]
+            if line.strip()
+        }
+        if content and not content.endswith("\n"):
+            content += "\n"
+        file_exists = True
+    else:
+        content = f"{header}\n"
+        existing = set()
+        file_exists = False
+
+    # ========== Find projects missing from the sync summary ==========
+    new_projects = [
+        project for project in df.index.astype(str).tolist()
+        if project not in existing
+    ]
+    if not new_projects:
+        if migrated:
+            with open(syncfname, "w") as fh:
+                fh.write(content)
+            if not args.no_git and repo is not None:
+                _gitAddRetry(repo, syncfname)
+                gitmod = True
+        return gitmod
+
+    # ========== Append the new projects (SSD TRUE, rest FALSE, Unsynced) ==========
+    new_lines = [
+        f"{project},TRUE,FALSE,FALSE,FALSE,FALSE,,Unsynced" for project in new_projects
+    ]
+    content += "\n".join(new_lines) + "\n"
+    with open(syncfname, "w") as fh:
+        fh.write(content)
+
+    if file_exists:
+        print(f"Added {len(new_projects)} new project(s) to {syncfname}: {new_projects}")
+    else:
+        print(f"New Node Sync Summary table built:{syncfname}")
+
+    # ========== Add the file to the github repo ==========
+    if not args.no_git and repo is not None:
+        _gitAddRetry(repo, syncfname)
+        gitmod = True
+
+    return gitmod
 
 def _syncSiteSensors(df_flog, ProjectInfo, project, node, args, repo, gitmod):
     """
@@ -528,6 +852,47 @@ def _syncSiteSensors(df_flog, ProjectInfo, project, node, args, repo, gitmod):
     return gitmod
 
 
+def _loadYAML(fname):
+    """
+    Load a YAML file, exiting with a readable message on syntax errors.
+
+    PyYAML's error already knows the line/column but buries it under a
+    long traceback; this prints the offending lines with a caret and a
+    plain-English hint for the common indentation mistake.
+
+    Parameters
+    ----------
+    fname : str
+        Path of the YAML file to load.
+
+    Returns
+    -------
+    object
+        The parsed YAML document.
+    """
+    with open(fname, "r") as f:
+        text = f.read()
+    try:
+        return yaml.safe_load(text)
+    except yaml.MarkedYAMLError as err:
+        mark = err.problem_mark or err.context_mark
+        lines = text.splitlines()
+        msg = [f"\nYAML syntax error in {fname}", f"  {err.problem}"]
+        if mark is not None:
+            msg[0] += f" (line {mark.line + 1}, column {mark.column + 1})"
+            lo, hi = max(0, mark.line - 3), min(len(lines), mark.line + 2)
+            for i in range(lo, hi):
+                flag = ">>" if i == mark.line else "  "
+                msg.append(f"{flag} {i + 1:4d} | {lines[i]}")
+                if i == mark.line:
+                    msg.append(f"   {'':4s} | {' ' * mark.column}^")
+        if "block sequence" in str(err.problem) or "mapping" in str(err.problem):
+            msg.append("  Hint: this is usually an indentation mismatch — every '- name:' item in a"
+                       " list must start in the same column as its siblings, and every key under"
+                       " it must be indented by exactly two more spaces.")
+        raise SystemExit("\n".join(msg)) from None
+
+
 def _defaultProjectYAML(project):
     """
     Generate a default project YAML structure.
@@ -559,6 +924,14 @@ def _defaultProjectYAML(project):
                     "orcid": ""
                 },
             ],
+            # NOTE: The RDS block is APPN-42 specific (Research Data Store
+            # tracking for FullCopy / Deliverables). It is intentionally kept
+            # here and is NOT present in the generic public ProjectBuilder.py.
+            # Do not remove when syncing changes from the generic version.
+            "RDS": {
+                "FullCopy": [],
+                "Deliverables": []
+            },
             "sites": [
                 {
                     "name": "",
@@ -569,24 +942,24 @@ def _defaultProjectYAML(project):
                     "longitude": np.nan,
                     "description": "",
                     "ControlledEnvironment":None,
-                    "sensors": [],  # "GOBI", "HIRES", "M3M"
+                    "sensors": [],  # auto-populated from FieldLog.csv as [{sensor: field-day count}]
                 },
             ]
-        },
+        },          
     }
     return project_data
 
 def check_yaml_structure(proj_data, default_structure):
     """
     Check if proj_data has the same structure as the default YAML.
-
+    
     Parameters
     ----------
     proj_data : dict
         The loaded project YAML data to check.
     default_structure : dict
         The default structure to compare against.
-
+    
     Returns
     -------
     is_valid : bool
@@ -595,32 +968,32 @@ def check_yaml_structure(proj_data, default_structure):
         List of missing key paths.
     """
     missing_keys = []
-
+    
     def check_nested_dict(actual, expected, path=""):
         for key, value in expected.items():
             current_path = f"{path}.{key}" if path else key
-
+            
             if key not in actual:
                 missing_keys.append(current_path)
             elif isinstance(value, dict) and isinstance(actual[key], dict):
                 check_nested_dict(actual[key], value, current_path)
             elif isinstance(value, list) and not isinstance(actual[key], list):
                 missing_keys.append(f"{current_path} (should be list)")
-
+    
     check_nested_dict(proj_data, default_structure)
     return len(missing_keys) == 0, missing_keys
 
 def update_yaml_structure(proj_data, default_structure):
     """
     Update proj_data to match the default structure by adding missing keys.
-
+    
     Parameters
     ----------
     proj_data : dict
         The project data to update.
     default_structure : dict
         The default structure to use as template.
-
+    
     Returns
     -------
     updated_data : dict
@@ -629,7 +1002,7 @@ def update_yaml_structure(proj_data, default_structure):
     def create_ordered_dict(actual, expected):
         """Create an OrderedDict with keys in the same order as expected."""
         ordered = OrderedDict()
-
+        
         # First, add all keys from expected in their original order
         for key, default_value in expected.items():
             if key in actual:
@@ -646,14 +1019,14 @@ def update_yaml_structure(proj_data, default_structure):
                     ordered[key] = []
                 else:
                     ordered[key] = default_value
-
+        
         # Then, add any extra keys from actual that aren't in expected
         for key, value in actual.items():
             if key not in ordered:
                 ordered[key] = value
-
+        
         return ordered
-
+    
     def convert_to_dict(obj):
         """Recursively convert OrderedDict to regular dict."""
         if isinstance(obj, OrderedDict):
@@ -664,7 +1037,7 @@ def update_yaml_structure(proj_data, default_structure):
             return [convert_to_dict(item) for item in obj]
         else:
             return obj
-
+    
     updated_data = create_ordered_dict(proj_data, default_structure)
     return convert_to_dict(updated_data)  # Convert to regular dict recursively
 
@@ -738,7 +1111,7 @@ def _projYAML(project, pym_fn, args, repo, gitmod):
             gitmod = True   
 
     # +++++ Load the yaml file +++++
-    Proj_data = yaml.safe_load(open(f"{pym_fn}", "r"))
+    Proj_data = _loadYAML(pym_fn)
 
     # ========== Migrate legacy single-researcher files ==========
     migrated = _migrateResearchers(Proj_data)
@@ -761,7 +1134,7 @@ def _projYAML(project, pym_fn, args, repo, gitmod):
             _gitAddRetry(repo, pym_fn)
             gitmod = True
         Proj_data = updated_data
-
+    
     # breakpoint()
     if not args.no_git:
         gitmod = GitChanged(repo, pym_fn, gitmod)
@@ -813,15 +1186,18 @@ def _df_col_check(dfx, fname, colnms, args, repo, gitmod, fill_val=None):
         # +++++ Add the missing columns to the DataFrame with a default value +++++
         if not missing_cols == {}:
             print(f"col missing in: {fname}. Fix applied by adding: {missing_cols}")
+            # +++++ Capture pre-migration row hashes +++++
+            # Adding columns changes the row hash. Registered rows (stored
+            # CheckSum matches the old-column hash) must stay registered,
+            # otherwise Rowchecker re-runs the date gates and historical
+            # rows hard-fail without --historical.
+            old_checks = {}
+            if "CheckSum" in dfx.columns and (missing_cols - {"CheckSum"}):
+                for idx, row in dfx.iterrows():
+                    hashes = pd.util.hash_pandas_object(row.drop("CheckSum"))
+                    old_checks[idx] = float(hashes.sum() % 100000000)
             for col in missing_cols:
                 dfx[col] = fill_val
-            # +++++ Invalidate any existing checksums +++++
-            # Adding columns changes the row hash, so previously stored
-            # CheckSum values would no longer match. Clearing them forces
-            # Rowchecker to recompute the checksum on the next pass instead
-            # of tripping the mismatch breakpoint.
-            if "CheckSum" in dfx.columns and (missing_cols - {"CheckSum"}):
-                dfx["CheckSum"] = np.nan
             # ===== Reorder and save =====
             dfx = dfx[colnms]
             # Preserve the original CSV layout: write the index only when the
@@ -829,6 +1205,21 @@ def _df_col_check(dfx, fname, colnms, args, repo, gitmod, fill_val=None):
             # the index). FieldLog-style frames have no named index and should
             # be written without one to avoid an extra unnamed column.
             dfx.to_csv(fname, index=dfx.index.name is not None)
+            # +++++ Re-checksum registered rows over the new columns +++++
+            # Re-read from disk so the recomputed hash reflects CSV dtypes
+            # (what Rowchecker will hash next run). Rows whose stored value
+            # verified against the pre-migration hash get a fresh checksum;
+            # mismatched rows keep the stale value so the pre-existing edit
+            # still surfaces in Rowchecker as before.
+            if old_checks:
+                dfx = pd.read_csv(fname)
+                for idx, row in dfx.iterrows():
+                    stored = row["CheckSum"]
+                    if pd.isna(stored) or stored != old_checks.get(idx):
+                        continue
+                    hashes = pd.util.hash_pandas_object(row.drop("CheckSum"))
+                    dfx.loc[idx, "CheckSum"] = float(hashes.sum() % 100000000)
+                dfx.to_csv(fname, index=False)
         if not args.no_git:
             _gitAddRetry(repo, fname)
             gitmod = True
@@ -904,7 +1295,7 @@ def _seedDocReadme(folder, kind, yyyysite, args, repo, gitmod):
     Notes
     -----
     Templates follow the Folder README example in the Plot Delineation
-    protocol. Existing READMEs are never overwritten — operators may have
+    protocol. Existing READMEs are never overwritten -- operators may have
     populated them with site-specific context.
     """
     fname = f"{folder}/README.md"
@@ -913,53 +1304,53 @@ def _seedDocReadme(folder, kind, yyyysite, args, repo, gitmod):
 
     if kind == "Plot_Layout":
         body = (
-            f"# Plot Layout — {yyyysite}\n\n"
+            f"# Plot Layout -- {yyyysite}\n\n"
             "Site-specific notes for the files in this folder. For the\n"
             "APPN-wide spec see the [Plot Delineation protocol]"
             "(https://github.com/ArdenB/APPN-Aerial-Standard-Operating-Procedures/"
             "blob/main/Protocols/PlotProtocols/PlotDelineation/Plot_Delineation.md).\n\n"
             "## Current main file\n"
-            f"- `{yyyysite}_plots.geojson` — fitted YYYY-MM-DD by <name>,\n"
+            f"- `{yyyysite}_plots.geojson` -- fitted YYYY-MM-DD by <name>,\n"
             "  method <FIELDimageR | DPIRD | GPT>.\n\n"
             "## Variants in use\n"
-            "- `plots_unbuffered` — used by <pipeline / person> for <reason>.\n"
-            "- `plots_{sensor}` — justified because <CRS / portion-of-plot reason>;\n"
+            "- `plots_unbuffered` -- used by <pipeline / person> for <reason>.\n"
+            "- `plots_{sensor}` -- justified because <CRS / portion-of-plot reason>;\n"
             "  approved by EWG on <date>.\n\n"
             "## Sampling campaigns\n"
-            "- `sampling_biomass_YYYYMMDD…` — operator, quadrat size, anything odd.\n\n"
+            "- `sampling_biomass_YYYYMMDD...` -- operator, quadrat size, anything odd.\n\n"
             "## Deprecated files\n"
             "| File | Replaced on | Reason | Superseded by |\n"
             "| --- | --- | --- | --- |\n"
             f"| `{yyyysite}_plots_YYYYMMDD_deprecated.geojson` | YYYY-MM-DD | "
             f"<reason> | `{yyyysite}_plots.geojson` |\n\n"
             "## Known issues / quirks\n"
-            "- e.g. \"HIRES flight 2025-10-12 had a 7 cm N–S offset — corrected in\n"
+            "- e.g. \"HIRES flight 2025-10-12 had a 7 cm N-S offset -- corrected in\n"
             "  re-process.\"\n"
         )
     elif kind == "Trial_Info":
         body = (
-            f"# Trial Info — {yyyysite}\n\n"
+            f"# Trial Info -- {yyyysite}\n\n"
             "Site-specific notes for the trial-information spreadsheet(s)\n"
             "in this folder. For the APPN-wide spec see the\n"
-            "[Plot Delineation protocol — Trial Information]"
+            "[Plot Delineation protocol -- Trial Information]"
             "(https://github.com/ArdenB/APPN-Aerial-Standard-Operating-Procedures/"
             "blob/main/Protocols/PlotProtocols/PlotDelineation/Plot_Delineation.md"
             "#joining-trial-information).\n\n"
             "## Current trial info file\n"
-            f"- `{yyyysite}_trial_info.csv` — source: <spreadsheet / contact>,\n"
+            f"- `{yyyysite}_trial_info.csv` -- source: <spreadsheet / contact>,\n"
             "  last updated YYYY-MM-DD.\n\n"
             "## Column definitions\n"
-            "- `plot_id` (mandatory) — joins to the plot file in `../Plot_Layout/`.\n"
-            "- `<column>` — <definition / units>.\n\n"
+            "- `plot_id` (mandatory) -- joins to the plot file in `../Plot_Layout/`.\n"
+            "- `<column>` -- <definition / units>.\n\n"
             "## Source spreadsheets and contacts\n"
-            "- <person / team> — <where the master spreadsheet lives>.\n\n"
+            "- <person / team> -- <where the master spreadsheet lives>.\n\n"
             "## Deprecated files\n"
             "| File | Replaced on | Reason | Superseded by |\n"
             "| --- | --- | --- | --- |\n"
             f"| `{yyyysite}_trial_info_YYYYMMDD_deprecated.csv` | YYYY-MM-DD | "
             f"<reason> | `{yyyysite}_trial_info.csv` |\n\n"
             "## Known quirks\n"
-            "- e.g. \"Plot 1042 was resown — exclude from emergence stats.\"\n"
+            "- e.g. \"Plot 1042 was resown -- exclude from emergence stats.\"\n"
         )
     else:
         raise ValueError(f"Unknown Documentation subfolder kind: {kind}")

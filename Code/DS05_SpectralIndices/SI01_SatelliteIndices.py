@@ -18,7 +18,7 @@ Nominal band centres feed the ``lambdaX`` constants used by the few
 wavelength-dependent indices (``DVIplus``, ``NDGI``, ``NIRvH2``);
 those indices are flagged in the report. Pixel values are vendor SR
 reflectance scaled by 20000 (verified empirically across all 20
-archive runs, 2026-08-21 — see ``SATELLITE_PORT_HANDOVER.md``).
+archive runs, 2026-08-21 — see ``docs/archive/2026-08_SATELLITE_PORT.md`` in the node-side APPN-42 repo).
 
 Runs whose ``05_Mosaic`` holds no usable multispectral keeper (the
 superseded halves of dual-date pairs, and the pansharpened-only
@@ -336,7 +336,7 @@ def satellite_band_definitions(sensor: str) -> pd.DataFrame:
     feeds the ``lambdaX`` constants used by the few wavelength-dependent
     indices (``DVIplus``, ``NDGI``, ``NIRvH2``) — per-platform band
     tables are deliberately not used (all JILIN platforms share the
-    same 4-band layout; see ``SATELLITE_PORT_HANDOVER.md``).
+    same 4-band layout; see ``docs/archive/2026-08_SATELLITE_PORT.md`` in the node-side APPN-42 repo).
 
     Parameters
     ----------

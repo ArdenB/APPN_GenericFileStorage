@@ -38,6 +38,7 @@
 !.github/
 !.github/**
 !Code/**
+!docs/**
 !reference/**
 !*FieldLog.csv
 !*ProjectsSummary.csv

@@ -12,6 +12,11 @@ This repository provides a data structure and automation scripts for managing da
 - **Customizable Structure:** Easily adapt the folder and metadata structure to suit different research needs.
 
 
+## How do I…?
+
+Task runbooks (new project, add a field day, duplicate runs, record issues,
+check processing status) are in [docs/guides/](docs/guides/README.md).
+
 ## Quick Start: Create Your First Project
 
 `ProjectBuilder.py` works in three passes. The first pass creates the node-level
@@ -328,6 +333,7 @@ git diff
 ## File Descriptions
 
 - **ProjectBuilder.py:** Main script for automating folder and metadata creation.
+- **Code/DS00_DataManagement/DM02_NewProject.py:** Registers a new project from a small spec yaml (appends the `{NodeName}_ProjectsSummary.csv` row, writes `ProjectSummary.yaml`) so ProjectBuilder can build it in one run — see [docs/guides/new-project.md](docs/guides/new-project.md).
 - **Code/DS00_DataManagement/DM01_StructureAdopter.py:** Audits an existing APPN-format tree and reconstructs the ProjectBuilder metadata files so the tree can be adopted (see *Adopting an Existing Data Store*).
 - **Code/DS01_StorageReporting/PS00_ProcessingStatus.py:** Scans every run and reports how far it has got (graw/gpro present, QC data, QC report, ...) per project, sensor and node; see [its README](Code/DS01_StorageReporting/README.md).
 - **NodeSummary.yaml:** YAML file listing nodes and their sensor platforms.
