@@ -12,6 +12,15 @@ unrelated to the repository version.
 
 ## [Unreleased]
 
+## [2026.12.1] - 2026-12-08
+
+### Fixed
+
+- `QA01_FlightComparison.py` v2.4 did not compile: a newline was lost on
+  the `fl = pd.read_csv(...)` line during the `run_decision` port
+  (`80558ac`), joining it onto the previous statement. Whole-file re-copy
+  from the development-master repo; no behaviour change.
+
 ## [2026.12.0] - 2026-12-08
 
 First tagged release. Locks in the state of the generic repository before the
@@ -36,5 +45,6 @@ remaining node-side QC-review work (QV02, `qc_review`) is ported across.
   `spectral_qc`) byte-synced with the development-master repository.
 - Task guides under `docs/guides/`; 18 test modules.
 
-[Unreleased]: https://github.com/ArdenB/APPN_GenericFileStorage/compare/v2026.12.0...HEAD
+[Unreleased]: https://github.com/ArdenB/APPN_GenericFileStorage/compare/v2026.12.1...HEAD
+[2026.12.1]: https://github.com/ArdenB/APPN_GenericFileStorage/compare/v2026.12.0...v2026.12.1
 [2026.12.0]: https://github.com/ArdenB/APPN_GenericFileStorage/releases/tag/v2026.12.0
